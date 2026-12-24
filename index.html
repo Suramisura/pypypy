@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Крестики-нолики по сети</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body {
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      background: #0f172a; color: #f8fafc; padding: 16px;
+    }
+    .card {
+      background: #1e293b; padding: 24px; border-radius: 16px; width: 100%; max-width: 380px;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.4); text-align: center;
+    }
+    h1 { margin: 0 0 16px; font-size: 22px; }
+    .box { background: #0f172a; padding: 12px; border-radius: 10px; margin-bottom: 12px; }
+    .id-row { display: flex; gap: 8px; margin-top: 8px; }
+    input {
+      width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #334155;
+      background: #1e293b; color: #fff; font-size: 14px; outline: none;
+    }
+    button {
+      padding: 10px 14px; border: none; border-radius: 8px; background: #3b82f6;
+      color: #fff; font-weight: 600; cursor: pointer; transition: 0.15s; white-space: nowrap;
+    }
+    button:hover { background: #2563eb; }
+    button.secondary { background: #475569; }
+    button.secondary:hover { background: #334155; }
+    .status { margin: 14px 0; font-size: 15px; font-weight: 600; color: #38bdf8; min-height: 22px; }
+    .board {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
+      margin: 16px auto; max-width: 280px;
+    }
+    .cell {
+      aspect-ratio: 1; background: #0f172a; border-radius: 12px; font-size: 42px;
+      font-weight: 800; display: flex; align-items: center; justify-content: center;
+      cursor: pointer; user-select: none; transition: 0.15s;
+    }
+    .cell:hover { background: #172033; }
+    .cell.x, .cell.o { cursor: default; }
+    .cell.x:hover, .cell.o:hover { background: #0f172a; }
+    .cell.x { color: #f43f5e; }
+    .cell.o { color: #10b981; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Крестики-нолики Онлайн</h1>
+
+    <div id="lobby">
+      <div class="box">
+        <div style="font-size: 13px; color: #94a3b8;">Твой ID комнаты (отправь другу):</div>
+        <div class="id-row">
+          <input id="myId" readonly value="Генерация ID..." />
+          <button class="secondary" onclick="copyId()">Копия</button>
+        </div>
+      </div>
+
+      <div class="box">
+        <div style="font-size: 13px; color: #94a3b8;">Или введи ID друга для подключения:</div>
+        <div class="id-row">
+          <input id="friendId" placeholder="Вставь ID друга" autocomplete="off" />
+          <button onclick="connectToFriend()">Играть</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="status" id="status">Загрузка сетевого модуля...</div>
+
+    <div id="gameArea" class="hidden">
+      <div class="board" id="board"></div>
+      <button id="restartBtn" class="hidden" onclick="requestRestart()">Сыграть ещё раз</button>
+    </div>
+  </div>
+
+  <script>
+    const statusEl   = document.getElementById('status');
+    const boardEl    = document.getElementById('board');
+    const lobbyEl    = document.getElementById('lobby');
+    const gameAreaEl = document.getElementById('gameArea');
+    const restartBtn = document.getElementById('restartBtn');
+    const myIdEl     = document.getElementById('myId');
+    const friendIdEl = document.getElementById('friendId');
+
+    let peer      = null;
+    let conn      = null;
+    let mySymbol  = '';
+    let turn      = 'X';
+    let board     = Array(9).fill('');
+    let gameActive = false;
+
+    // ---------- Загрузка PeerJS с fallback ----------
+    const cdnList = [
+      'https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js',
+      'https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js'
+    ];
+
+    function loadPeerScript(idx) {
+      if (idx >= cdnList.length) {
+        statusEl.textContent = 'Не удалось загрузить PeerJS. Проверьте интернет или блокировщики.';
+        return;
+      }
+      const s = document.createElement('script');
+      s.src = cdnList[idx];
+      s.onload = () => initPeer(idx);
+      s.onerror = () => loadPeerScript(idx + 1);
+      document.head.appendChild(s);
+    }
+
+    // ---------- Инициализация Peer ----------
+    function initPeer(fromIdx) {
+      // Если CDN отдал невалидный контент (HTML вместо JS) — пробуем следующий
+      if (typeof Peer === 'undefined') {
+        loadPeerScript(fromIdx + 1);
+        return;
+      }
+
+      statusEl.textContent = 'Подключение к серверу...';
+      try {
+        peer = new Peer();
+      } catch (e) {
+        statusEl.textContent = 'Ошибка инициализации PeerJS: ' + e.message;
+        return;
+      }
+
+      peer.on('open', (id) => {
+        myIdEl.value = id;
+        statusEl.textContent = 'Готово! Отправь свой ID другу или введи его ID.';
+      });
+
+      peer.on('error', (err) => {
+        if (err.type === 'peer-unavailable') {
+          resetToLobby('Друг не найден. Проверь ID.');
+        } else {
+          statusEl.textContent = 'Ошибка сети: ' + err.type;
+        }
+      });
+
+      peer.on('disconnected', () => {
+        statusEl.textContent = 'Переподключение к серверу...';
+        try { peer.reconnect(); } catch (_) { /* ignore */ }
+      });
+
+      peer.on('connection', (connection) => {
+        // Только одно активное соединение. Входящее → хост (X)
+        if (conn) { try { connection.close(); } catch (_) {} return; }
+        conn = connection;
+        mySymbol = 'X';
+        setupConnection();
+      });
+    }
+
+    // ---------- Подключение к другу (гость → O) ----------
+    function connectToFriend() {
+      if (!peer) { statusEl.textContent = 'Подожди загрузки...'; return; }
+      if (conn)  { statusEl.textContent = 'Уже есть соединение или идёт подключение.'; return; }
+
+      const fId = friendIdEl.value.trim();
+      if (!fId) { statusEl.textContent = 'Введи ID друга'; return; }
+
+      statusEl.textContent = 'Подключение к другу...';
+      conn = peer.connect(fId);
+      mySymbol = 'O';
+      setupConnection();
+    }
+
+    friendIdEl.addEventListener('keypress', (e) => {
+      if (e.key === 'Enter') connectToFriend();
+    });
+
+    // ---------- Обработчики соединения ----------
+    function setupConnection() {
+      // Фиксируем ссылку: старые обработчики (от прошлых попыток подключения)
+      // не должны реагировать на события после смены conn
+      const thisConn = conn;
+
+      thisConn.on('open', () => {
+        if (conn !== thisConn) return;
+        lobbyEl.classList.add('hidden');
+        gameAreaEl.classList.remove('hidden');
+        startNewGame();
+      });
+
+      thisConn.on('data', (data) => {
+        if (conn !== thisConn) return;
+        if (!data || typeof data !== 'object') return;
+
+        if (data.type === 'move') {
+          // Валидация: индекс 0..8, символ X/O
+          if (Number.isInteger(data.index) && data.index >= 0 && data.index <= 8 &&
+              (data.symbol === 'X' || data.symbol === 'O')) {
+            applyMove(data.index, data.symbol);
+          }
+        } else if (data.type === 'restart') {
+          startNewGame();
+        }
+      });
+
+      thisConn.on('error', () => {
+        if (conn !== thisConn) return;
+        statusEl.textContent = 'Ошибка соединения.';
+      });
+
+      thisConn.on('close', () => {
+        if (conn !== thisConn) return;
+        resetToLobby('Друг отключился. Можно подключиться заново.');
+      });
+    }
+
+    // ---------- Безопасная отправка ----------
+    function safeSend(data) {
+      if (!conn) return false;
+      if (conn.open === false) return false;
+      try {
+        conn.send(data);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    // ---------- Сброс в лобби ----------
+    function resetToLobby(message) {
+      conn = null;
+      mySymbol = '';
+      turn = 'X';
+      board = Array(9).fill('');
+      gameActive = false;
+      restartBtn.classList.add('hidden');
+      gameAreaEl.classList.add('hidden');
+      lobbyEl.classList.remove('hidden');
+      if (message) statusEl.textContent = message;
+    }
+
+    // ---------- Игровая логика ----------
+    function startNewGame() {
+      board = Array(9).fill('');
+      turn = 'X';
+      gameActive = true;
+      restartBtn.classList.add('hidden');
+      renderBoard();
+      updateStatus();
+    }
+
+    function renderBoard() {
+      boardEl.innerHTML = '';
+      board.forEach((val, idx) => {
+        const cell = document.createElement('div');
+        cell.className = 'cell' + (val ? ' ' + val.toLowerCase() : '');
+        cell.textContent = val;
+        cell.onclick = () => handleCellClick(idx);
+        boardEl.appendChild(cell);
+      });
+    }
+
+    function handleCellClick(idx) {
+      if (!gameActive || turn !== mySymbol || board[idx] !== '') return;
+      applyMove(idx, mySymbol);
+      safeSend({ type: 'move', index: idx, symbol: mySymbol });
+    }
+
+    function applyMove(idx, symbol) {
+      if (!gameActive) return;
+      if (board[idx] !== '') return;                // клетка занята
+      if (symbol !== 'X' && symbol !== 'O') return; // некорректный символ
+
+      board[idx] = symbol;
+      renderBoard();
+
+      const winner = checkWinner();
+      if (winner) {
+        gameActive = false;
+        statusEl.textContent = winner === 'draw'
+          ? 'Ничья!'
+          : (winner === mySymbol ? 'Ты победил! 🎉' : 'Победил друг!');
+        restartBtn.classList.remove('hidden');
+      } else {
+        turn = turn === 'X' ? 'O' : 'X';
+        updateStatus();
+      }
+    }
+
+    function updateStatus() {
+      statusEl.textContent = turn === mySymbol
+        ? `Твой ход (${mySymbol})`
+        : `Ход друга (${turn})...`;
+    }
+
+    function requestRestart() {
+      if (!safeSend({ type: 'restart' })) {
+        statusEl.textContent = 'Соединение потеряно. Обнови страницу.';
+        return;
+      }
+      startNewGame();
+    }
+
+    function checkWinner() {
+      // Все 8 выигрышных линий
+      const lines = '012,345,678,036,147,258,048,246'.split(',');
+      for (const line of lines) {
+        const a = +line[0], b = +line[1], c = +line[2];
+        if (board[a] && board[a] === board[b] && board[a] === board[c]) {
+          return board[a];
+        }
+      }
+      return board.includes('') ? null : 'draw';
+    }
+
+    // ---------- Копирование ID ----------
+    function copyId() {
+      if (!myIdEl.value || myIdEl.value.includes('Генерация')) {
+        statusEl.textContent = 'ID ещё не готов...';
+        return;
+      }
+      if (!navigator.clipboard || !navigator.clipboard.writeText) {
+        statusEl.textContent = 'Копирование недоступно. Скопируй вручную.';
+        return;
+      }
+      navigator.clipboard.writeText(myIdEl.value).then(
+        () => statusEl.textContent = 'ID скопирован! Отправь его другу.',
+        () => statusEl.textContent = 'Не удалось скопировать. Скопируй вручную.'
+      );
+    }
+
+    // ---------- Старт ----------
+    loadPeerScript(0);
+  </script>
+</body>
+</html>
